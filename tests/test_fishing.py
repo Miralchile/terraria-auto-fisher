@@ -1,6 +1,6 @@
 import unittest
 from collections import Counter
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import cv2
 import numpy as np
@@ -62,15 +62,18 @@ class FishingTest(unittest.TestCase):
         self.assertIsNone(fishing.observe(lake(y=101), 1))
         self.assertIs(fishing.observe(lake(y=101), 1.05), Action.REEL)
         self.assertIsNone(fishing.observe(lake(), 1.9))
-        self.assertIs(fishing.observe(lake(None), 2.1), Action.CAST)
-        for t in (2.2, 2.75, 3.1):
+        self.assertEqual(fishing.reels, 0)
+        self.assertIsNone(fishing.observe(lake(None), 2))
+        self.assertIs(fishing.observe(lake(None), 2.45), Action.CAST)
+        self.assertEqual(fishing.reels, 1)
+        for t in (2.5, 2.75, 3.1):
             self.assertIsNone(fishing.observe(lake(y=106), t))
-        for t in (3.3, 3.4, 3.89):
+        for t in (3.63, 3.66, 4.09):
             self.assertIsNone(fishing.observe(lake(x=178), t))
         self.assertTrue(fishing.ready)
         self.assertEqual(fishing.point, (178, 90))
-        fishing.observe(lake(178, 103), 4)
-        self.assertIs(fishing.observe(lake(178, 102), 4.05), Action.REEL)
+        fishing.observe(lake(178, 103), 4.3)
+        self.assertIs(fishing.observe(lake(178, 102), 4.35), Action.REEL)
 
     def test_flash_and_distant_motion_do_not_reel(self):
         fishing = settled()
@@ -112,10 +115,53 @@ class FishingTest(unittest.TestCase):
         fishing = settled()
         fishing.observe(lake(y=101), 1)
         fishing.observe(lake(y=101), 1.1)
-        self.assertIs(fishing.observe(lake(None), 2.2), Action.CAST)
+        self.assertIsNone(fishing.observe(lake(None), 1.8))
+        self.assertIs(fishing.observe(lake(None), 2.25), Action.CAST)
         self.assertIsNone(fishing.observe(lake(None), 6))
         with self.assertRaisesRegex(RuntimeError, "浮漂"):
             fishing.observe(lake(None), 12)
+
+    def test_fully_submerged_float_can_leave_a_uniform_patch(self):
+        fishing = settled()
+        fishing.observe(lake(None), 1.0)
+        self.assertIs(fishing.observe(lake(None), 1.1), Action.REEL)
+        self.assertIsNone(fishing.observe(lake(None), 2.0))
+        self.assertIs(fishing.observe(lake(None), 2.45), Action.CAST)
+
+    def test_no_recast_if_reel_has_no_effect(self):
+        for still in (lake(), lake(y=102)):
+            fishing = settled()
+            fishing.observe(lake(y=102), 1)
+            self.assertIs(fishing.observe(lake(y=102), 1.05), Action.REEL)
+            for i in range(1, 34):
+                self.assertIsNone(fishing.observe(still, 1.05 + i / 10))
+            with self.assertRaisesRegex(RuntimeError, "未确认收竿"):
+                fishing.observe(still, 4.7)
+            self.assertEqual(fishing.reels, 0)
+
+    def test_submerged_float_with_line_does_not_confirm_reel(self):
+        fishing = Fishing((145, 90), None, 0, lake(None))
+        for t in (0, 0.1, 0.55):
+            fishing.observe(lake(), t)
+        self.assertTrue(fishing.line_seen)
+        fishing.observe(lake(y=102), 1)
+        self.assertIs(fishing.observe(lake(y=102), 1.05), Action.REEL)
+        for t in (1.8, 2.3, 2.7):
+            only_line = lake(None)
+            cv2.line(only_line, (80, 64), (145, 90), (240, 250, 250), 2)
+            self.assertIsNone(fishing.observe(only_line, t))
+        self.assertEqual(fishing.reels, 0)
+        self.assertIsNone(fishing.observe(lake(None), 3.1))
+        self.assertIs(fishing.observe(lake(None), 3.6), Action.CAST)
+
+    def test_matching_static_texture_is_not_a_new_cast(self):
+        still = lake()
+        fishing = Fishing((145, 90), None, 0, still)
+        for t in (0, 0.1, 0.7, 4, 7):
+            self.assertIsNone(fishing.observe(still, t))
+        self.assertFalse(fishing.ready)
+        with self.assertRaisesRegex(RuntimeError, "入水"):
+            fishing.observe(still, 8.1)
 
     def test_screen_change_or_blank_calibration_stops(self):
         with self.assertRaisesRegex(RuntimeError, "变化"):
@@ -138,35 +184,35 @@ class InputTest(unittest.TestCase):
         self.desktop = Mock()
         self.desktop.position.return_value = (340, 90)
         self.desktop.pressed.return_value = set()
-        window = Window(7, 0, 0, 800, 600)
+        self.window = Window(7, 0, 0, 800, 600)
         with patch("floatline.session.mss.mss"):
-            self.session = Session(self.desktop, window, (170, 145), None, None, None)
+            self.session = Session(self.desktop, self.window, (170, 145), None, None, None, "K")
 
-    def test_focus_loss_or_escape_prevents_click(self):
+    def test_focus_loss_or_escape_prevents_input(self):
         self.desktop.pressed.return_value = {"Esc"}
         with self.assertRaises(RuntimeError):
-            self.session.click()
+            self.session.press()
         self.desktop.pressed.return_value = set()
         self.desktop.check_window.side_effect = RuntimeError("inactive")
         with self.assertRaisesRegex(RuntimeError, "inactive"):
-            self.session.click()
-        self.desktop.button.assert_not_called()
+            self.session.press()
+        self.desktop.key_event.assert_not_called()
 
-    def test_cursor_move_prevents_click(self):
+    def test_cursor_move_prevents_input(self):
         self.desktop.position.return_value = (351, 90)
         with self.assertRaisesRegex(RuntimeError, "鼠标"):
-            self.session.click()
-        self.desktop.button.assert_not_called()
+            self.session.press()
+        self.desktop.key_event.assert_not_called()
 
-    def test_release_even_if_wait_interrupted(self):
-        with (
-            patch("floatline.session.time.sleep", side_effect=InterruptedError),
-            self.assertRaises(InterruptedError),
-        ):
-            self.session.click()
-        self.assertEqual(
-            [call.args[0] for call in self.desktop.button.call_args_list], [True, False]
-        )
+    def test_stop_releases_key_before_next_tick(self):
+        self.session.press()
+        self.session.close()
+        self.assertEqual(self.desktop.key_event.call_args_list, [call("K", True), call("K", False)])
+
+    def test_empty_sonar_selection_never_casts(self):
+        with self.assertRaisesRegex(ValueError, "至少"):
+            Session(self.desktop, self.window, None, frozenset(), None, None, "K")
+        self.desktop.key_event.assert_not_called()
 
 
 class SonarTest(unittest.TestCase):
@@ -195,26 +241,25 @@ class SonarTest(unittest.TestCase):
 class SessionTest(unittest.TestCase):
     def test_sonar_skip_reel_then_recast_with_real_ocr_and_mock_desktop(self):
         from concurrent.futures import ThreadPoolExecutor
-        from unittest.mock import call
 
         desktop = Mock()
-        desktop.position.return_value = (30, 40)
+        desktop.position.return_value = (30, 120)
         desktop.pressed.return_value = set()
         with (
             ThreadPoolExecutor(max_workers=1) as pool,
             patch("floatline.session.mss.mss") as capture,
             patch("floatline.session.time.monotonic") as clock,
-            patch("floatline.session.time.sleep"),
         ):
             clock.return_value = 100
             reader = pool.submit(Sonar)
             reader.result(timeout=45)
             session = Session(
-                desktop, Window(7, 0, 0, 320, 136), (145, 90), frozenset({2300}), reader, pool
+                desktop, Window(7, 0, 0, 320, 136), (145, 90), frozenset({2300}), reader, pool, "K"
             )
 
             def step(t, name):
-                image = lake()
+                image = lake(None) if name is None else lake()
+                name = name or ""
                 font = cv2.FONT_HERSHEY_SIMPLEX
                 width = cv2.getTextSize(name, font, 0.8, 2)[0][0]
                 cv2.putText(image, name, (145 - width // 2, 52), font, 0.8, (235, 245, 250), 2)
@@ -232,13 +277,17 @@ class SessionTest(unittest.TestCase):
             step(1.8, "")
             step(1.95, "")
             self.assertEqual(session.status, "等待声呐提示")
-            desktop.button.assert_not_called()
+            desktop.key_event.assert_not_called()
             for i in range(4):
                 step(2.1 + i * 0.15, "Tuna")
+            step(2.75, "")
+            self.assertEqual(session.reels, 0)
+            press = [call("K", True), call("K", False)]
+            self.assertEqual(desktop.key_event.call_args_list, press)
+            for t in (3.25, 3.7, 3.85, 4.1, 4.3):
+                step(t, None)
             self.assertEqual(session.reels, 1)
-            self.assertEqual(desktop.button.call_args_list, [call(True), call(False)])
-            step(3.6, "")
-            self.assertEqual(desktop.button.call_args_list, [call(True), call(False)] * 2)
+            self.assertEqual(desktop.key_event.call_args_list, press * 2)
             for i in range(8):
                 step(5 + i * 0.15, "")
             self.assertTrue(session.fishing.ready)

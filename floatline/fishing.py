@@ -1,4 +1,4 @@
-"""Fishing decisions. No desktop access or implicit mouse events here."""
+"""Fishing decisions. Use the visible float and line to confirm changes of state."""
 
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -63,10 +63,30 @@ def dip(current: np.ndarray, prior: np.ndarray) -> bool:
     return changed.mean() >= 0.08 and np.count_nonzero(changed.sum(axis=1) >= 3) >= 9
 
 
+def line_visible(frame: np.ndarray, water: np.ndarray, point: Point) -> bool:
+    # A fish pulls the float under the water while the line remains above it.
+    # Look for a connected stroke above the surface, relative to the uncast scene.
+    x, y = point
+    area = np.s_[max(0, y - 64) : y - 7, max(0, x - 136) : x + 136]
+    current, empty = frame[area], water[area]
+    diff = cv2.absdiff(current, empty).max(axis=2)
+    threshold = max(14, (float(current.max()) + float(empty.max())) * 0.10)
+    stats = cv2.connectedComponentsWithStats((diff > threshold).astype(np.uint8))[2][1:]
+    return any(
+        max(w, h) >= 18 and h >= 4 and top + h >= len(current) - 10 for _, top, w, h, _ in stats
+    )
+
+
 class Fishing:
     """Follow one cast at a time. None means catch-all, an empty list never does."""
 
-    def __init__(self, point: Point, allowed: frozenset[int] | None, now: float):
+    def __init__(
+        self,
+        point: Point,
+        allowed: frozenset[int] | None,
+        now: float,
+        water: np.ndarray | None = None,
+    ):
         if allowed == frozenset():
             raise ValueError("请至少选择一种声呐渔获。")
         self.origin = self.point = point
@@ -78,7 +98,10 @@ class Fishing:
         self.before_motion = None
         self.previous_label = None
         self.confirmed_label = None
-        self.cast_at = None
+        self.water = water
+        self.line_seen = False
+        self.reeling_since = self.clear_since = None
+        self.reels = 0
         self.observe_at = now
 
     def locate(self, frame: np.ndarray) -> Point | None:
@@ -93,7 +116,7 @@ class Fishing:
 
     def settle(self, frame: np.ndarray, now: float):
         if now - self.observe_at > 8:
-            raise RuntimeError("未找到稳定浮漂。检查鱼饵和落点，重新抛竿并标记。")
+            raise RuntimeError("没有确认浮漂入水。请检查钓鱼键、鱼饵与落点，重新开始。")
         point = self.origin if self.template is None else self.locate(frame)
         if point is None or self.previous is None:
             self.stable_since = None
@@ -114,15 +137,42 @@ class Fishing:
                 self.template = edges(sample)
                 if self.template.std() < 9:
                     raise RuntimeError("浮漂特征太弱。请在亮处抛竿，对准浮漂中心重新标记。")
+            if self.water is not None:
+                if motion(sample, patch(self.water, point)).mean() < 0.025:
+                    return
+                self.line_seen = line_visible(frame, self.water, point)
             self.ready = True
 
-    def observe(self, frame: np.ndarray, now: float) -> Action | None:
-        if self.cast_at is not None:
-            if now >= self.cast_at:
-                self.cast_at = None
-                self.observe_at = now + 1.15
-                return Action.CAST
+    def check_reel(self, frame: np.ndarray, now: float) -> Action | None:
+        elapsed = now - self.reeling_since
+        if elapsed > 3.5:
+            raise RuntimeError("未确认收竿，已暂停重抛。请检查钓鱼键和画面遮挡。")
+        if elapsed < 0.65:
             return None
+        x, y = self.point
+        # Test both the quiet and submerged float. An ignored key can leave either one.
+        area = edges(frame[max(y - 23, 0) : y + 34, max(x - 24, 0) : x + 24])
+        visible = any(
+            cv2.matchTemplate(area, t, cv2.TM_CCOEFF_NORMED).max()
+            >= (0.86 if self.line_seen else 0.72)
+            for t in (self.template, self.bite)
+            if t.std() > 0  # A constant template scores 1.0 against every image.
+        )
+        if visible or (self.line_seen and line_visible(frame, self.water, self.point)):
+            self.clear_since = None
+        elif self.clear_since is None:
+            self.clear_since = now
+        elif now - self.clear_since >= 0.40:
+            self.reeling_since = self.clear_since = None
+            self.water = frame
+            self.reels += 1
+            self.observe_at = now + 1.15
+            return Action.CAST
+        return None
+
+    def observe(self, frame: np.ndarray, now: float) -> Action | None:
+        if self.reeling_since is not None:
+            return self.check_reel(frame, now)
         if now < self.observe_at:
             return None
         if not self.ready:
@@ -139,7 +189,7 @@ class Fishing:
                     # The splash collapses quickly. A second frame still has to
                     # differ from the quiet water but need not span as many rows.
                     if motion(current, self.before_motion).mean() >= 0.08:
-                        return self.reel(now)
+                        return self.reel(now, current)
                     self.before_motion = None
                 elif dip(current, prior):
                     self.before_motion = prior
@@ -153,11 +203,12 @@ class Fishing:
         self.previous_label = item
         self.confirmed_label = item if confirmed else None
         if confirmed and item.id in self.allowed:
-            return self.reel(now)
+            return self.reel(now, patch(self.previous, self.point))
         return None
 
-    def reel(self, now: float) -> Action:
-        self.cast_at = now + 1.0
+    def reel(self, now: float, sample: np.ndarray) -> Action:
+        self.reeling_since = now
+        self.bite = edges(sample)
         self.ready = False
         self.previous = self.stable_since = self.previous_label = None
         self.before_motion = None

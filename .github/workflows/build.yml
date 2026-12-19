@@ -24,6 +24,9 @@ jobs:
         run: python -m pip install -r requirements.txt pyinstaller==6.19.0
       - name: Test decisions, interface and OCR
         run: python -m unittest discover -s tests -v
+      - name: Verify key press, held state and release in a Windows test window
+        if: runner.os == 'Windows'
+        run: python -m checks.windows_input
       - name: Build and launch the offline self-test
         run: python build.py
       - uses: actions/upload-artifact@v7.0.2

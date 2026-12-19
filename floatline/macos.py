@@ -1,4 +1,4 @@
-"""macOS screen points, Quartz button events and permission checks."""
+"""macOS screen points, Quartz keyboard events and permission checks."""
 
 import AppKit
 import ApplicationServices as AX
@@ -70,7 +70,31 @@ def check_window(target: Window | None = None) -> Window:
     raise RuntimeError("没有找到鼠标下的游戏窗口。")
 
 
-def button(down: bool):
-    kind = CG.kCGEventLeftMouseDown if down else CG.kCGEventLeftMouseUp
-    event = CG.CGEventCreateMouseEvent(None, kind, position(), CG.kCGMouseButtonLeft)
+def running() -> bool:
+    return any(
+        app.bundleURL() is not None
+        and app.bundleURL().lastPathComponent().casefold() == "terraria.app"
+        for app in AppKit.NSWorkspace.sharedWorkspace().runningApplications()
+    )
+
+
+def move(point: Point):
+    error = CG.CGWarpMouseCursorPosition(point)
+    if error != CG.kCGErrorSuccess:
+        raise RuntimeError(f"无法将指针移回抛竿位置（Quartz {error}）。")
+
+
+# ANSI virtual key codes from Carbon/HIToolbox/Events.h.
+CODES = {"K": 40, "L": 37, "P": 35, "O": 31}
+
+
+def key_event(key: str, down: bool):
+    code = CODES[key]
+    if down and any(
+        CG.CGEventSourceKeyState(SOURCE, k) for k in (code, 54, 55, 56, 58, 59, 60, 61, 62)
+    ):
+        raise RuntimeError(f"请松开 {key} 和组合键，关闭聊天框后重新开始。")
+    event = CG.CGEventCreateKeyboardEvent(None, code, down)
+    if event is None:
+        raise RuntimeError(f"Quartz 无法创建 {key} 键盘事件。")
     CG.CGEventPost(CG.kCGHIDEventTap, event)

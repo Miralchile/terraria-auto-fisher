@@ -17,9 +17,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .bindings import Bindings
 from .catalog import DEFAULT_IDS
 from .picker import Picker, button, label
 from .session import Session
+from .setup import KeyDialog, profile_path
 from .sonar import Sonar
 
 HERE = Path(__file__).parent
@@ -35,14 +37,14 @@ class MainWindow(QWidget):
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.keys = set()
         self.last_preview = 0.0
-        self.setWindowTitle("浮标 · Terraria Auto Fisher")
+        self.setWindowTitle("浮标 · Floatline 0.2.0")
         self.setWindowIcon(QIcon(str(ART / "icon.svg")))
         self.setObjectName("root")
         self.setAttribute(Qt.WA_StyledBackground)
         style = (HERE / "desktop.qss").read_text(encoding="utf-8")
         self.setStyleSheet(style.replace("@art", ART.as_posix()))
-        self.setMinimumSize(856, 590)
-        self.resize(910, 640)
+        self.setMinimumSize(856, 620)
+        self.resize(930, 660)
         layout = QHBoxLayout(self)
         layout.setSpacing(0)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -73,13 +75,13 @@ class MainWindow(QWidget):
         panel.addWidget(self.preview)
 
         session_info = QHBoxLayout()
-        self.state = label("待标记", "stat")
+        self.state = label("", "stat")
         self.counter = label("收竿 0 次", "tag")
         session_info.addWidget(self.state)
         session_info.addStretch()
         session_info.addWidget(self.counter)
         panel.addLayout(session_info)
-        self.detail = label("先在游戏中手动抛出第一竿。", "minor")
+        self.detail = label("", "minor")
         self.detail.setWordWrap(True)
         self.detail.setMinimumHeight(38)
         panel.addWidget(self.detail)
@@ -87,6 +89,9 @@ class MainWindow(QWidget):
         self.permission.hide()
         self.permission.clicked.connect(lambda: self.permissions(True))
         panel.addWidget(self.permission)
+        self.setup = button("设置钓鱼键", "setup")
+        self.setup.clicked.connect(self.edit_key)
+        panel.addWidget(self.setup)
         self.modes = QButtonGroup(self)
         self.everything = button("无声呐     咬钩就收竿", "mode")
         self.sonar = button("有声呐     只收白名单", "mode")
@@ -99,13 +104,13 @@ class MainWindow(QWidget):
         self.modes.buttonClicked.connect(self.configure)
         panel.addStretch()
         for key, text in [
-            ("[", "鼠标指向浮漂，标记位置"),
-            ("]", "移回瞄准点，开始或停止"),
-            ("Esc", "立即停止"),
+            ("]", "瞄准水面，抛出第一竿"),
+            ("[", "指向浮漂，标记后自动钓"),
+            ("]  /  Esc", "停止钓鱼"),
         ]:
             row = QHBoxLayout()
             keycap = label(key, "key")
-            keycap.setFixedWidth(43)
+            keycap.setFixedWidth(58)
             keycap.setAlignment(Qt.AlignCenter)
             row.addWidget(keycap)
             row.addWidget(label(text, "step"))
@@ -124,9 +129,32 @@ class MainWindow(QWidget):
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.timeout.connect(self.tick)
-        self.timer.start(50)
+        self.timer.start(16)
+        self.refresh()
+
+    def refresh(self):
+        self.setup.setText("设置钓鱼键")
+        self.state.setText("请设置钓鱼键")
+        try:
+            key = Bindings(profile_path(self.settings)).fishing_key()
+            self.setup.setText(f"钓鱼键  {key}    ·    键位设置")
+            self.state.setText("准备就绪")
+            self.detail.setText("手持鱼竿，瞄准水面后按 ]。")
+        except FileNotFoundError:
+            self.detail.setText("未找到游戏键位文件。点击下方设置，选择 input profiles.json。")
+        except (OSError, ValueError) as exc:
+            self.detail.setText(str(exc))
         if sys.platform == "darwin":
             self.permissions(False)
+
+    def edit_key(self):
+        self.timer.stop()
+        self.mark = None
+        try:
+            KeyDialog(self).exec()
+            self.refresh()
+        finally:
+            self.timer.start()
 
     def permissions(self, request):
         if request:
@@ -137,9 +165,8 @@ class MainWindow(QWidget):
             self.state.setText("需要系统权限")
             self.detail.setText("在隐私与安全性中允许" + "、".join(missing) + "，然后重启应用。")
             self.permission.setText(f"申请{missing[0]}权限")
-        else:
-            self.state.setText("待标记")
-            self.detail.setText("先在游戏中手动抛出第一竿。")
+        elif request:
+            self.refresh()
 
     def update_mode(self):
         if self.sonar.isChecked():
@@ -155,21 +182,26 @@ class MainWindow(QWidget):
         self.update_mode()
 
     def stop(self, reason):
-        if self.session:
-            self.session.close()
-            self.session = None
-        self.state.setText("已停止")
+        active, self.session = self.session, None
+        self.mark = None
+        self.state.setText("已停止" if active else "未启动")
         self.detail.setText(reason)
         self.stop_button.hide()
-        self.everything.setEnabled(True)
-        self.sonar.setEnabled(True)
-        self.picker.setEnabled(True)
+        for widget in (self.everything, self.sonar, self.picker, self.setup):
+            widget.setEnabled(True)
+        if active:
+            try:
+                active.close()
+            except (OSError, RuntimeError) as exc:
+                self.detail.setText(f"{reason} 释放输入时出错：{exc}")
 
     def start(self):
-        if self.mark is None:
-            raise ValueError("请先抛竿，把鼠标指向浮漂，按左方括号键标记。")
-        window, point = self.mark
+        window, point = self.mark if self.mark else (self.desktop.check_window(), None)
         sonar = self.sonar.isChecked()
+        try:
+            key = Bindings(profile_path(self.settings)).fishing_key()
+        except FileNotFoundError as exc:
+            raise ValueError("找不到键位文件，请先点击「设置钓鱼键」。") from exc
         self.session = Session(
             self.desktop,
             window,
@@ -177,13 +209,13 @@ class MainWindow(QWidget):
             frozenset(self.picker.selected) if sonar else None,
             self.reader if sonar else None,
             self.executor,
+            key,
         )
-        self.state.setText("钓鱼中")
+        self.mark = None
         self.counter.setText("收竿 0 次")
         self.stop_button.show()
-        self.everything.setEnabled(False)
-        self.sonar.setEnabled(False)
-        self.picker.setEnabled(False)
+        for widget in (self.everything, self.sonar, self.picker, self.setup):
+            widget.setEnabled(False)
         QApplication.beep()
 
     def tick(self):
@@ -193,27 +225,38 @@ class MainWindow(QWidget):
             keys = self.desktop.pressed()
             new = keys - self.keys
             self.keys = keys
-            if self.session and new:
-                self.stop("已手动停止。")
-                return
-            if "[" in new:
+            if self.session:
+                if new & {"]", "Esc"}:
+                    self.stop("已手动停止。")
+                    return
+                if "[" in new and self.session.first_cast is not None and not self.session.fishing:
+                    self.session.mark(self.desktop.position())
+                    QApplication.beep()
+            elif "Esc" in new and self.mark:
+                self.stop("已取消标记。")
+            elif "[" in new:
                 window = self.desktop.check_window()
                 point = self.desktop.position()
                 window.region(point)
                 self.mark = window, point
                 self.state.setText("已标记")
-                self.detail.setText("将鼠标移回刚才的抛竿瞄准点，按 ] 开始。")
+                self.detail.setText("鱼线留在水里。按 ] 接管，当前位置将用于下一次抛竿。")
                 QApplication.beep()
-            elif "]" in new:
+            elif "]" in new and "Esc" not in keys:
                 self.start()
             if self.session:
                 frame = self.session.tick()
+                if self.session.fishing:
+                    self.state.setText("钓鱼中")
+                elif self.session.first_cast is not None:
+                    self.state.setText("等你标记")
+                else:
+                    self.state.setText("准备抛竿")
                 self.detail.setText(self.session.status)
                 self.counter.setText(f"收竿 {self.session.reels} 次")
-                if time.monotonic() - self.last_preview >= 0.25:
+                if frame is not None and time.monotonic() - self.last_preview >= 0.25:
                     self.show_frame(frame)
-                    self.last_preview = time.monotonic()
-        except Exception as exc:  # noqa: BLE001 - a failed desktop operation must end the session.
+        except Exception as exc:  # noqa: BLE001 - A failed desktop operation must end the session.
             self.stop(str(exc) or type(exc).__name__)
             QApplication.beep()
 

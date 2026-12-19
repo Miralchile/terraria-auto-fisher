@@ -2,7 +2,7 @@
 
 import sys
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from floatline.fishing import Window
 
@@ -11,7 +11,7 @@ GAME = Window(42, 20, 30, 820, 630)
 
 @unittest.skipUnless(sys.platform == "win32", "Win32 adapter")
 class WindowsTest(unittest.TestCase):
-    def test_only_the_original_game_window_and_click_target_are_accepted(self):
+    def test_only_the_original_game_window_and_cursor_are_accepted(self):
         from floatline import windows as api
 
         with (
@@ -39,10 +39,30 @@ class WindowsTest(unittest.TestCase):
                 api.check_window(GAME)
             mouse.assert_not_called()
 
+    def test_scan_codes_and_system_error_are_visible(self):
+        from floatline import windows as api
+
+        self.assertEqual(api.ct.sizeof(api.Input), 40)
+        with (
+            patch.object(api.win32api, "GetAsyncKeyState", return_value=0) as getkey,
+            patch.object(api, "send_input", return_value=1) as send,
+        ):
+            api.key_event("K", True)
+            api.key_event("K", False)
+            sent = [args[1]._obj.data.keyboard for args, _ in send.call_args_list]
+            self.assertEqual([(s.vk, s.scan, s.flags) for s in sent], [(0, 0x25, 8), (0, 0x25, 10)])
+            send.return_value = 0
+            with self.assertRaisesRegex(RuntimeError, "Windows"):
+                api.key_event("K", True)
+            getkey.return_value = 0x8000
+            with self.assertRaisesRegex(RuntimeError, "松开"):
+                api.key_event("K", True)
+            self.assertEqual(send.call_count, 3)
+
 
 @unittest.skipUnless(sys.platform == "darwin", "Quartz adapter")
 class MacTest(unittest.TestCase):
-    def test_only_the_original_game_window_and_click_target_are_accepted(self):
+    def test_only_the_original_game_window_and_cursor_are_accepted(self):
         from floatline import macos as api
 
         app = Mock()
@@ -74,3 +94,20 @@ class MacTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 api.check_window()
             post.assert_not_called()
+
+    def test_keyboard_event_codes_and_held_key(self):
+        from floatline import macos as api
+
+        with (
+            patch.object(api.CG, "CGEventSourceKeyState", return_value=False) as getkey,
+            patch.object(api.CG, "CGEventCreateKeyboardEvent", return_value="event") as create,
+            patch.object(api.CG, "CGEventPost") as post,
+        ):
+            api.key_event("K", True)
+            api.key_event("K", False)
+            self.assertEqual(create.call_args_list, [call(None, 40, True), call(None, 40, False)])
+            self.assertEqual(post.call_count, 2)
+            getkey.return_value = True
+            with self.assertRaisesRegex(RuntimeError, "松开"):
+                api.key_event("K", True)
+            self.assertEqual(post.call_count, 2)
