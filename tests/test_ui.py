@@ -1,13 +1,14 @@
 import json
 import os
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, call, patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import numpy as np
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, QTimer
 from PySide6.QtWidgets import QApplication
 from test_bindings import create_profile
 
@@ -40,8 +41,9 @@ class InterfaceTest(unittest.TestCase):
         self.screen.grab.side_effect = lambda rect: np.zeros(
             (rect[3] - rect[1], rect[2] - rect[0], 4), dtype=np.uint8
         )
-        clock = patch("floatline.session.time.monotonic", return_value=90)
-        self.clock = clock.start()
+        clock = patch("floatline.session.time")
+        self.clock = clock.start().monotonic
+        self.clock.return_value = 90
         self.addCleanup(clock.stop)
         self.desktop.missing_permissions.return_value = []
         self.desktop.pressed.return_value = set()
@@ -72,13 +74,53 @@ class InterfaceTest(unittest.TestCase):
         self.window.sonar.click()
         self.assertTrue(self.settings.value("sonar", type=bool))
         self.window.reader.result(timeout=45)
-        self.assertIn("声呐药效", self.window.picker.foot.text())
+        self.window.tick()
+        self.assertIn("声呐已就绪", self.window.picker.foot.text())
         create_profile(self.temp.name)
         with self.assertRaisesRegex(ValueError, "钓鱼键"):
             self.window.start()
         self.desktop.key_event.assert_not_called()
         self.window.everything.click()
         self.assertFalse(self.settings.value("sonar", type=bool))
+
+    def test_switch_remains_interactive_during_model_startup(self):
+        self.window.show()
+        self.app.processEvents()
+        start = time.perf_counter()
+        self.window.sonar.click()
+        launched = time.perf_counter()
+        worker = self.window.reader
+        self.assertTrue(self.window.sonar.isChecked())
+        self.assertIn("声呐", self.window.picker.foot.text())
+        # Run real Qt events (including two mode changes) during cold startup.
+        times = [start, launched]
+        timer = QTimer()
+        timer.setInterval(10)
+        timer.timeout.connect(lambda: times.append(time.perf_counter()))
+        timer.start()
+        self.window.everything.click()
+        self.assertTrue(self.window.everything.isChecked())
+        self.window.sonar.click()
+        self.assertIs(worker, self.window.reader)
+        picker = self.window.picker
+        picker.search.setText("鲈鱼")
+        picker.checks[identify("鲈鱼")].click()
+        self.assertIn(2290, picker.selected)
+        while not worker.done() and time.perf_counter() - start < 55:
+            self.app.processEvents()
+            time.sleep(0.003)
+        timer.stop()
+        ready = time.perf_counter()
+        self.assertTrue(worker.done())
+        worker.result()
+        self.window.tick()
+        self.assertGreater(len(times), 2)
+        self.assertIn("声呐已就绪", self.window.picker.foot.text())
+        print(
+            f"Sonar switch {(launched - start) * 1000:.1f} ms; warm-up {(ready - start) * 1000:.0f} ms; "
+            f"{len(times) - 2} Qt ticks; max gap {max(np.diff([*times, ready])) * 1000:.1f} ms",
+            flush=True,
+        )
 
     def tick(self, *keys):
         self.clock.return_value += 0.05

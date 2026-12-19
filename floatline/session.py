@@ -2,14 +2,14 @@
 
 import math
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor
 
 import cv2
 import mss
 import numpy as np
 
-from .fishing import Action, Fishing, Point, Window
-from .sonar import Sonar
+from .fishing import SONAR_MAX_AGE, Action, Fishing, Point, Window
+from .sonar import Reading, read
 
 
 class Session:
@@ -19,8 +19,8 @@ class Session:
         window: Window,
         mark: Point | None,
         allowed: frozenset[int] | None,
-        reader: Future[Sonar] | None,
-        executor: ThreadPoolExecutor,
+        reader: Future[None] | None,
+        executor: ProcessPoolExecutor,
         key: str,
     ):
         if allowed == frozenset():
@@ -33,11 +33,12 @@ class Session:
         self.allowed = allowed
         self.reader = reader
         self.executor = executor
-        self.pending = None
+        self.pending = self.read_point = self.label_box = None
         self.read_at = self.grab_at = 0.0
         self.release_at = self.cast_at = self.park_at = None
         self.first_cast = self.before_cast = self.fishing = None
         self.status = "松开 ] 后抛出第一竿"
+        self.sonar_note = ""
         if mark is not None:
             self.mark(mark)
         self.screen = mss.mss()
@@ -81,7 +82,7 @@ class Session:
 
     def mark(self, point: Point):
         self.desktop.check_window(self.window)
-        self.rect = self.window.region(point)
+        self.rect = self.window.region(point, sonar=self.allowed is not None)
         left, top, right, bottom = self.rect
         x, y = point
         water = None
@@ -110,29 +111,58 @@ class Session:
     def grab(self, rect):
         return cv2.cvtColor(np.asarray(self.screen.grab(rect)), cv2.COLOR_BGRA2BGR)
 
+    def accept_readings(self, readings: tuple[Reading, ...], now: float):
+        self.label_box = None
+        # Don't confirm a name from an earlier bite or another location.
+        expired = now - self.read_at >= SONAR_MAX_AGE
+        if expired or abs(self.fishing.point[0] - self.read_point[0]) > 12:
+            self.fishing.label(None, now)
+            if expired:
+                self.status = self.sonar_note = "声呐识别超时"
+            else:
+                self.status = "已跟随浮漂移动"
+            return None
+        matches = [entry for entry in readings if entry.item is not None]
+        found = matches[0] if len(matches) == 1 else None
+        previous = self.fishing.previous_label
+        action = self.fishing.label(found.item if found else None, now)
+        if found:
+            self.label_box = found.box
+            if action:
+                self.sonar_note = f"最近识别 · {found.item.zh}　已命中白名单"
+            elif self.fishing.confirmed_label:
+                self.status = f"放过 · {found.item.zh}（未勾选）"
+                self.sonar_note = f"最近识别 · {found.item.zh}　未勾选，已放过"
+            else:
+                self.status = f"读到 · {found.item.zh}，正在确认"
+        elif len(matches) > 1:
+            self.status = self.sonar_note = "同时出现多个名称，等待下一次"
+        elif readings:
+            text = max(readings, key=lambda entry: entry.score).text
+            self.status = self.sonar_note = f"未可靠匹配 · {text[:18]}"
+        else:
+            if previous and not self.sonar_note:
+                self.sonar_note = f"仅一次读到 {previous.zh}，未收竿"
+            self.status = "等待声呐提示"
+        return action
+
     def scan(self, frame, now):
         if not self.reader.done():
             self.status = "正在加载本地声呐识别模型"
             return None
+        self.reader.result()  # Re-raise a worker startup failure.
         if self.pending is not None:
             if not self.pending.done():
                 return None
-            result = self.pending.result()
+            action = self.accept_readings(self.pending.result(), now)
             self.pending = None
-            # A delayed inference must not act on a later bite.
-            action = self.fishing.label(result if now - self.read_at < 0.65 else None, now)
             if action:
                 return action
-            item = self.fishing.confirmed_label
-            self.status = f"放过 · {item.zh}" if item else "等待声呐提示"
-        if now - self.read_at >= 0.12:
-            x, y = self.fishing.point
-            left = max(x - 220, 0)
-            # A bright bobber can itself be recognized as a single Chinese glyph.
-            # Only the floating name above it belongs in the OCR input.
-            area = frame[: y - 8, left : x + 220]
+        if now - self.read_at >= 0.075:
             self.read_at = now
-            self.pending = self.executor.submit(self.reader.result().read, area, x - left)
+            self.read_point = self.fishing.point
+            x, y = self.read_point
+            self.pending = self.executor.submit(read, frame[: y - 6], x)
         return None
 
     def tick(self):
@@ -176,6 +206,7 @@ class Session:
             item = self.fishing.confirmed_label
             self.status = f"正在确认收竿 · {item.zh}" if item else "正在确认收竿"
         elif action is Action.CAST:
+            self.label_box = None
             self.check()
             self.move(self.aim)
             self.cast_at = now + 0.10

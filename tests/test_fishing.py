@@ -8,7 +8,7 @@ import numpy as np
 from floatline.catalog import CATCHES, identify
 from floatline.fishing import Action, Fishing, Window
 from floatline.session import Session
-from floatline.sonar import Sonar
+from floatline.sonar import Reading, read, warm_up, worker_pool
 
 
 def lake(x=145, y=90):
@@ -243,56 +243,132 @@ class InputTest(unittest.TestCase):
         self.desktop.key_event.assert_not_called()
 
 
-class SonarTest(unittest.TestCase):
-    def test_ambiguity_and_low_confidence(self):
-        ocr = Sonar.__new__(Sonar)
-        ocr.engine = Mock()
-        image = np.zeros((100, 240, 3), np.uint8)
-        center = np.array([[200, 50], [280, 50], [280, 86], [200, 86]])
-        for boxes, texts, scores in [
-            ([center], ["Bass"], [0.62]),
-            ([center + 140], ["Bass"], [0.99]),
-            ([center, center + 5], ["Bass", "Trout"], [0.91, 0.95]),
-            ([], [], []),
-        ]:
-            ocr.engine.return_value = Mock(boxes=boxes, txts=texts, scores=scores)
-            self.assertIsNone(ocr.read(image, 120))
+def popup(image, name, center, bottom, color=(235, 245, 250)):
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    width = cv2.getTextSize(name, font, 0.8, 2)[0][0]
+    for shade, stroke in [((150, 10, 10), 7), (color, 2)]:
+        cv2.putText(
+            image, name, (center - width // 2, bottom), font, 0.8, shade, stroke, cv2.LINE_AA
+        )
 
-    def test_bundled_recognition(self):
-        ocr = Sonar()
-        image = np.full((120, 400, 3), 35, np.uint8)
-        self.assertIsNone(ocr.read(image, 200))
-        cv2.putText(image, "Golden Crate", (96, 78), cv2.FONT_HERSHEY_SIMPLEX, 1, (70, 217, 255), 2)
-        self.assertEqual(ocr.read(image, 200), identify("金匣"))
+
+class SonarTest(unittest.TestCase):
+    def test_low_confidence_and_exact_names(self):
+        for text, score, expected in [
+            ("Bass", 0.62, None),
+            ("鱸魚", 0.99, 2290),
+            ("大黃蜂金枪鱼", 0.95, 2451),
+            ("金枪", 0.99, None),
+            ("金枪鱼钩", 0.99, None),
+            ("珍珠木匣", 0.99, 3979),
+        ]:
+            result = Reading(text, score, (105, 40, 177, 63)).item
+            self.assertEqual(result.id if result else None, expected)
+
+    def test_bundled_recognition_and_blue_shadow(self):
+        image = np.full((120, 520, 3), 35, np.uint8)
+        self.assertEqual(read(image, 230), ())
+        popup(image, "Golden Crate", 165, 77, color=(235, 120, 125))
+        self.assertEqual([r.item for r in read(image, 211)], [identify("金匣")])
+        self.assertEqual(read(image, 420), ())
+        # Yellow writing without a sonar shadow is not a bite.
+        plain = np.full_like(image, 45)
+        cv2.putText(plain, "Bass", (160, 70), cv2.FONT_HERSHEY_SIMPLEX, 1, (70, 217, 255), 2)
+        self.assertEqual(read(plain, 200), ())
+
+    def test_ambiguous_stale_or_changed_position_breaks_confirmation(self):
+        with patch("floatline.session.mss.mss"):
+            desktop = Mock()
+            desktop.position.return_value = (30, 120)
+            session = Session(
+                desktop, Window(7, 0, 0, 320, 136), (145, 90), frozenset({2290}), None, None, "K"
+            )
+        self.addCleanup(session.close)
+        session.fishing = settled(frozenset({2290}))
+        session.read_at = 2.0
+        session.read_point = (145, 90)
+        bass = Reading("Bass", 0.98, (88, 35, 149, 64))
+        tuna = Reading("Tuna", 0.96, (90, 4, 151, 32))
+        self.assertIsNone(session.accept_readings((bass,), 2.05))
+        self.assertIsNone(session.accept_readings((tuna, bass), 2.18))
+        self.assertIn("多个", session.sonar_note)
+        self.assertIsNone(session.accept_readings((bass,), 2.35))
+        self.assertIsNone(session.accept_readings((bass,), 2.67))
+        self.assertIn("超时", session.sonar_note)
+        session.read_at = 2.7
+        self.assertIsNone(session.accept_readings((bass,), 2.8))
+        session.fishing.point = (186, 90)
+        self.assertIsNone(session.accept_readings((bass,), 2.9))
+        self.assertIsNone(session.fishing.previous_label)
+        desktop.key_event.assert_not_called()
+
+    def test_follow_both_directions_without_chasing_a_single_splash(self):
+        fishing = settled(frozenset({2336}))
+        for x in (215, 96, 141, 177):
+            prev = fishing.point
+            fishing.observe(lake(x), 1)
+            self.assertEqual(fishing.point, prev)
+            fishing.observe(lake(x), 1.1)
+            self.assertEqual(fishing.point, (x, 90))
+        self.assertTrue(fishing.ready)
+
+    def test_one_reading_cannot_confirm_a_much_later_bite(self):
+        fishing = settled(frozenset({2290}))
+        bass = identify("鲈鱼")
+        self.assertIsNone(fishing.label(bass, 1.0))
+        self.assertIsNone(fishing.label(bass, 2.0))
+        self.assertIs(fishing.label(bass, 2.1), Action.REEL)
+
+    def test_manual_cast_cannot_recast_over_a_drifting_float_after_missed_reel(self):
+        fishing = Fishing((145, 90), frozenset({2290}), 0)
+        for t in (0, 0.1, 0.55):
+            fishing.observe(lake(), t)
+        self.assertIsNone(fishing.label(identify("鲈鱼"), 1.0))
+        self.assertIs(fishing.label(identify("鲈鱼"), 1.1), Action.REEL)
+        for t, x in ((2.95, 170), (3.45, 181), (4.0, 185)):
+            self.assertIsNone(fishing.observe(lake(x), t))
+        with self.assertRaisesRegex(RuntimeError, "未确认收竿"):
+            fishing.observe(lake(185), 4.7)
+        self.assertEqual(fishing.reels, 0)
+
+    def test_pending_reader_does_not_block_the_next_frame(self):
+        reader = Mock()
+        reader.done.return_value = False
+        with patch("floatline.session.mss.mss"):
+            desk = Mock()
+            desk.position.return_value = (30, 120)
+            session = Session(
+                desk, Window(7, 0, 0, 320, 136), (145, 90), frozenset({2290}), reader, None, "K"
+            )
+        self.addCleanup(session.close)
+        self.assertIsNone(session.scan(lake(), 1.0))
+        reader.result.assert_not_called()
+        self.assertIn("加载", session.status)
 
 
 class SessionTest(unittest.TestCase):
     def test_sonar_skip_reel_then_recast_with_real_ocr_and_mock_desktop(self):
-        from concurrent.futures import ThreadPoolExecutor
-
         desktop = Mock()
         desktop.position.return_value = (30, 120)
         desktop.pressed.return_value = set()
         with (
-            ThreadPoolExecutor(max_workers=1) as pool,
+            worker_pool() as pool,
             patch("floatline.session.mss.mss") as capture,
-            patch("floatline.session.time.monotonic") as clock,
+            patch("floatline.session.time") as clock,
         ):
-            clock.return_value = 100
-            reader = pool.submit(Sonar)
+            clock.monotonic.return_value = 100
+            reader = pool.submit(warm_up)
             reader.result(timeout=45)
             session = Session(
                 desktop, Window(7, 0, 0, 320, 136), (145, 90), frozenset({2300}), reader, pool, "K"
             )
 
-            def step(t, name):
-                image = lake(None) if name is None else lake()
-                name = name or ""
-                font = cv2.FONT_HERSHEY_SIMPLEX
-                width = cv2.getTextSize(name, font, 0.8, 2)[0][0]
-                cv2.putText(image, name, (145 - width // 2, 52), font, 0.8, (235, 245, 250), 2)
+            def step(t, name, center=145):
+                image = lake(None) if name is None else lake(center)
+                if name:
+                    popup(image, name, center, 52)
                 capture.return_value.grab.return_value = cv2.cvtColor(image, cv2.COLOR_BGR2BGRA)
-                clock.return_value = 100 + t
+                clock.monotonic.return_value = 100 + t
                 session.tick()
                 if session.pending:
                     session.pending.result(timeout=10)
@@ -302,13 +378,17 @@ class SessionTest(unittest.TestCase):
             for i in range(4):
                 step(1.2 + i * 0.15, "Bumblebee Tuna")
             self.assertIn("大黄蜂金枪鱼", session.status)
-            step(1.8, "")
-            step(1.95, "")
+            step(1.8, "", 218)
+            step(1.95, "", 218)
+            self.assertEqual(session.fishing.point, (218, 90))
+            self.assertIn("已放过", session.sonar_note)
+            self.assertEqual(session.status, "已跟随浮漂移动")
+            step(2.04, "", 218)
             self.assertEqual(session.status, "等待声呐提示")
             desktop.key_event.assert_not_called()
             for i in range(4):
-                step(2.1 + i * 0.15, "Tuna")
-            step(2.75, "")
+                step(2.1 + i * 0.15, "Tuna", 218)
+            step(2.75, "", 218)
             self.assertEqual(session.reels, 0)
             press = [call("K", True), call("K", False)]
             self.assertEqual(desktop.key_event.call_args_list, press)

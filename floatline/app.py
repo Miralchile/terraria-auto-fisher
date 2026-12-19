@@ -1,7 +1,6 @@
 import json
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -22,7 +21,7 @@ from .catalog import DEFAULT_IDS
 from .picker import Picker, button, label
 from .session import Session
 from .setup import KeyDialog, profile_path
-from .sonar import Sonar
+from .sonar import warm_up, worker_pool
 
 HERE = Path(__file__).parent
 ART = HERE / "art"
@@ -34,10 +33,11 @@ class MainWindow(QWidget):
         self.desktop = desktop
         self.settings = settings
         self.mark = self.session = self.reader = None
-        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.executor = worker_pool()
+        self.warming_up = False
         self.keys = set()
         self.last_preview = 0.0
-        self.setWindowTitle("浮标 · Floatline 0.2.0")
+        self.setWindowTitle("浮标 · Floatline 0.3.0")
         self.setWindowIcon(QIcon(str(ART / "icon.svg")))
         self.setObjectName("root")
         self.setAttribute(Qt.WA_StyledBackground)
@@ -169,12 +169,18 @@ class MainWindow(QWidget):
             self.refresh()
 
     def update_mode(self):
-        if self.sonar.isChecked():
-            self.picker.foot.setText("声呐药效消失或未读清名称时，保持鱼线入水，等待下一次提示。")
-            if self.reader is None:
-                self.reader = self.executor.submit(Sonar)
-        else:
+        if not self.sonar.isChecked():
             self.picker.foot.setText("当前为无声呐模式，白名单仅在有声呐模式下生效。")
+            return
+        if self.reader is None:
+            self.reader = self.executor.submit(warm_up)
+        self.warming_up = not self.reader.done()
+        if self.warming_up:
+            self.picker.foot.setText("正在加载本地声呐识别…  可以继续编辑白名单。")
+        elif error := self.reader.exception():
+            self.picker.foot.setText(f"声呐启动失败 · {error}")
+        else:
+            self.picker.foot.setText("声呐已就绪 · 药效消失或未读清名称时不会收竿。")
 
     def configure(self):
         self.settings.setValue("sonar", self.sonar.isChecked())
@@ -198,6 +204,10 @@ class MainWindow(QWidget):
     def start(self):
         window, point = self.mark if self.mark else (self.desktop.check_window(), None)
         sonar = self.sonar.isChecked()
+        if sonar:
+            self.update_mode()
+            if self.reader.done():
+                self.reader.result()
         try:
             key = Bindings(profile_path(self.settings)).fishing_key()
         except FileNotFoundError as exc:
@@ -219,6 +229,9 @@ class MainWindow(QWidget):
         QApplication.beep()
 
     def tick(self):
+        if self.warming_up and self.reader.done():
+            self.warming_up = False
+            self.update_mode()
         if self.permission.isVisible():
             return
         try:
@@ -253,6 +266,8 @@ class MainWindow(QWidget):
                 else:
                     self.state.setText("准备抛竿")
                 self.detail.setText(self.session.status)
+                if self.session.sonar_note:
+                    self.picker.foot.setText(self.session.sonar_note)
                 self.counter.setText(f"收竿 {self.session.reels} 次")
                 if frame is not None and time.monotonic() - self.last_preview >= 0.25:
                     self.show_frame(frame)
@@ -262,8 +277,14 @@ class MainWindow(QWidget):
 
     def show_frame(self, frame):
         x, y = self.session.fishing.point
-        image = frame.copy()
-        cv2.circle(image, (x, y), 18, (98, 225, 255), 2)
+        # Keep the preview centered on the tracked bobber as it drifts.
+        left = max(0, min(x - 240, frame.shape[1] - 480))
+        top = max(0, y - 146)
+        image = frame[top : top + 196, left : left + 480].copy()
+        cv2.circle(image, (x - left, y - top), 18, (98, 225, 255), 2)
+        if self.session.label_box:
+            x1, y1, x2, y2 = self.session.label_box
+            cv2.rectangle(image, (x1 - left, y1 - top), (x2 - left, y2 - top), (171, 248, 130), 2)
         h, w = image.shape[:2]
         qimage = QImage(image.data, w, h, image.strides[0], QImage.Format_BGR888)
         self.preview.setPixmap(

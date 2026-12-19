@@ -9,6 +9,8 @@ import numpy as np
 from .catalog import Catch
 
 Point = tuple[int, int]
+SONAR_RADIUS = 176
+SONAR_MAX_AGE = 0.65
 
 
 @dataclass(frozen=True)
@@ -23,14 +25,16 @@ class Window:
         x, y = point
         return self.left <= x < self.right and self.top <= y < self.bottom
 
-    def region(self, point: Point) -> tuple[int, int, int, int]:
+    def region(self, point: Point, *, sonar: bool = False) -> tuple[int, int, int, int]:
         x, y = point
         if not (self.left + 18 <= x <= self.right - 18 and self.top + 18 <= y <= self.bottom - 18):
             raise ValueError("浮漂离窗口边缘太近，请换个落点重新标记。")
+        # Leave room for both horizontal drift and the full length of a popup.
+        half_width, above = (500, 200) if sonar else (240, 146)
         return (
-            max(self.left, x - 240),
-            max(self.top, y - 146),
-            min(self.right, x + 240),
+            max(self.left, x - half_width),
+            max(self.top, y - above),
+            min(self.right, x + half_width),
             min(self.bottom, y + 50),
         )
 
@@ -104,7 +108,9 @@ class Fishing:
         self.ready = False
         self.stable_since = None
         self.before_motion = None
+        self.pending_point = None
         self.previous_label = None
+        self.previous_label_at = now
         self.confirmed_label = None
         self.water = water
         self.old_cursor = old_cursor
@@ -113,15 +119,36 @@ class Fishing:
         self.reels = 0
         self.observe_at = now
 
-    def locate(self, frame: np.ndarray) -> Point | None:
-        x, y = self.origin
-        left, top = max(0, x - 126), max(0, y - 21)
-        area = frame[top : y + 21, left : x + 126]
+    def locate(self, frame: np.ndarray, *, follow: bool = False) -> Point | None:
+        x = self.point[0] if follow else self.origin[0]
+        y = self.origin[1]
+        radius = SONAR_RADIUS if self.allowed is not None else 126
+        left, top = max(0, x - radius), max(0, y - 21)
+        area = frame[top : y + 21, left : x + radius]
         scores = cv2.matchTemplate(edges(area), self.template, cv2.TM_CCOEFF_NORMED)
         _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
-        if score < 0.54:
+        if score < (0.62 if follow else 0.54):
             return None
         return (left + dx + 16, top + dy + 13)
+
+    def follow_float(self, frame: np.ndarray):
+        # A skipped bite can leave the line in the water at a different x.
+        # Match a settled float, never the moving text or a single splash.
+        candidate = self.locate(frame, follow=True)
+        last = self.pending_point
+        self.pending_point = candidate
+        if candidate is None or last is None:
+            return
+        x, y = candidate
+        if abs(x - last[0]) > 5 or abs(y - last[1]) > 4 or abs(x - self.point[0]) <= 3:
+            return
+        if (
+            self.water is not None
+            and motion(patch(frame, candidate), patch(self.water, candidate)).mean() < 0.025
+        ):
+            return
+        self.point = candidate
+        self.previous_label = self.confirmed_label = None
 
     def settle(self, frame: np.ndarray, now: float):
         if now - self.observe_at > 8:
@@ -162,7 +189,10 @@ class Fishing:
             return None
         x, y = self.point
         # Test both the quiet and submerged float. An ignored key can leave either one.
-        area = edges(frame[max(y - 23, 0) : y + 34, max(x - 24, 0) : x + 24])
+        # A missed reel can leave the float sideways after the bite, including
+        # on a manual first cast where there is no reference for the line.
+        radius = SONAR_RADIUS if self.allowed is not None else 24
+        area = edges(frame[max(y - 23, 0) : y + 34, max(x - radius, 0) : x + radius])
         visible = any(
             cv2.matchTemplate(area, t, cv2.TM_CCOEFF_NORMED).max()
             >= (0.86 if self.line_seen else 0.72)
@@ -194,7 +224,9 @@ class Fishing:
         elif self.previous is not None:
             if np.mean(cv2.absdiff(frame, self.previous).max(axis=2) > 30) > 0.40:
                 raise RuntimeError("画面大幅变化，已停止。请重新标记浮漂。")
-            if self.allowed is None:
+            if self.allowed is not None:
+                self.follow_float(frame)
+            else:
                 current = patch(frame, self.point)
                 prior = patch(self.previous, self.point)
                 # Compare both frames to the same quiet patch: ignore a one-frame flash,
@@ -213,8 +245,13 @@ class Fishing:
     def label(self, item: Catch | None, now: float) -> Action | None:
         if not self.ready or self.allowed is None:
             return None
-        confirmed = item is not None and item == self.previous_label
+        confirmed = (
+            item is not None
+            and item == self.previous_label
+            and now - self.previous_label_at < SONAR_MAX_AGE
+        )
         self.previous_label = item
+        self.previous_label_at = now
         self.confirmed_label = item if confirmed else None
         if confirmed and item.id in self.allowed:
             return self.reel(now, patch(self.previous, self.point))
@@ -224,6 +261,7 @@ class Fishing:
         self.reeling_since = now
         self.bite = edges(sample)
         self.ready = False
+        self.pending_point = None
         self.previous = self.stable_since = self.previous_label = None
         self.before_motion = None
         return Action.REEL

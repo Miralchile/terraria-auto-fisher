@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import onnxruntime
+import rapidocr
 from PySide6.QtGui import QGuiApplication, QIcon
 
 ROOT = Path(__file__).resolve().parent
@@ -16,6 +17,7 @@ MAC = sys.platform == "darwin"
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 app = QGuiApplication([])
 ort = Path(onnxruntime.__file__).parent
+ocr = Path(rapidocr.__file__).parent
 packages = ["rapidocr", "onnxruntime", "mss"]
 packages += (
     ["pyobjc-framework-Quartz", "pyobjc-framework-ApplicationServices"]
@@ -38,7 +40,9 @@ subprocess.run(
         "--icon=build/icon.png",
         "--osx-bundle-identifier=io.github.miralchile.floatline",
         "--hidden-import=rapidocr.main",
-        "--collect-data=rapidocr",
+        f"--add-data={ocr / 'config.yaml'}:rapidocr",
+        f"--add-data={ocr / 'default_models.yaml'}:rapidocr",
+        f"--add-data={ocr / 'models' / 'PP-OCRv6_rec_small.onnx'}:rapidocr/models",
         *[f"--recursive-copy-metadata={name}" for name in packages],
         "--add-data=notices:notices",
         f"--add-data={ort / 'LICENSE'}:notices/onnxruntime",
