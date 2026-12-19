@@ -21,7 +21,7 @@ def lake(x=145, y=90):
 
 
 def settled(allowed=None):
-    fishing = Fishing((145, 90), allowed, 0)
+    fishing = Fishing((145, 90), allowed, 0, lake(None))
     for t in (0, 0.05, 0.25, 0.5):
         fishing.observe(lake(), t)
     assert fishing.ready
@@ -121,6 +121,21 @@ class FishingTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "浮漂"):
             fishing.observe(lake(None), 12)
 
+    def test_first_manual_reel_waits_out_the_dip_before_learning_open_water(self):
+        fishing = Fishing((145, 90), None, 0)
+        for t in (0, 0.1, 0.55):
+            fishing.observe(lake(), t)
+        fishing.observe(lake(y=102), 1.0)
+        self.assertIs(fishing.observe(lake(y=102), 1.1), Action.REEL)
+        for t in (1.9, 2.4, 2.6):
+            moving_line = lake(None)
+            cv2.line(moving_line, (80, 64), (145, 90), (240, 250, 250), 2)
+            self.assertIsNone(fishing.observe(moving_line, t))
+        self.assertIsNone(fishing.water)
+        self.assertIsNone(fishing.observe(lake(None), 2.9))
+        self.assertIs(fishing.observe(lake(None), 3.35), Action.CAST)
+        np.testing.assert_array_equal(fishing.water, lake(None))
+
     def test_fully_submerged_float_can_leave_a_uniform_patch(self):
         fishing = settled()
         fishing.observe(lake(None), 1.0)
@@ -153,6 +168,19 @@ class FishingTest(unittest.TestCase):
         self.assertEqual(fishing.reels, 0)
         self.assertIsNone(fishing.observe(lake(None), 3.1))
         self.assertIs(fishing.observe(lake(None), 3.6), Action.CAST)
+
+    def test_moved_game_cursor_is_not_a_persistent_fishing_line(self):
+        empty = lake(None)
+        cv2.rectangle(empty, (145, 54), (159, 80), (70, 20, 225), -1)
+        fishing = Fishing((145, 90), None, 0, empty, (145, 54))
+        for t in (0, 0.1, 0.55):
+            fishing.observe(lake(), t)
+        self.assertTrue(fishing.line_seen)
+        fishing.observe(lake(y=102), 1.0)
+        self.assertIs(fishing.observe(lake(y=102), 1.05), Action.REEL)
+        self.assertIsNone(fishing.observe(lake(None), 1.9))
+        self.assertIs(fishing.observe(lake(None), 2.45), Action.CAST)
+        self.assertIsNone(fishing.old_cursor)
 
     def test_matching_static_texture_is_not_a_new_cast(self):
         still = lake()
@@ -284,12 +312,12 @@ class SessionTest(unittest.TestCase):
             self.assertEqual(session.reels, 0)
             press = [call("K", True), call("K", False)]
             self.assertEqual(desktop.key_event.call_args_list, press)
-            for t in (3.25, 3.7, 3.85, 4.1, 4.3):
+            for t in (3.25, 3.7, 3.85, 4.1, 4.4, 4.85, 5.0, 5.25):
                 step(t, None)
             self.assertEqual(session.reels, 1)
             self.assertEqual(desktop.key_event.call_args_list, press * 2)
             for i in range(8):
-                step(5 + i * 0.15, "")
+                step(6.1 + i * 0.15, "")
             self.assertTrue(session.fishing.ready)
             session.close()
             capture.return_value.close.assert_called_once()

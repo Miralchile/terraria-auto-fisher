@@ -102,7 +102,10 @@ class Session:
                 self.park = (x + side * min(245, (self.window.right - self.window.left) // 3), y)
         self.move(self.park)
         self.status = "正在确认浮漂入水"
-        self.fishing = Fishing((x - left, y - top), self.allowed, time.monotonic() + 0.2, water)
+        cursor = (ax - left, ay - top) if self.park != self.aim else None
+        self.fishing = Fishing(
+            (x - left, y - top), self.allowed, time.monotonic() + 0.2, water, cursor
+        )
 
     def grab(self, rect):
         return cv2.cvtColor(np.asarray(self.screen.grab(rect)), cv2.COLOR_BGRA2BGR)

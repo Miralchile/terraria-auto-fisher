@@ -63,13 +63,20 @@ def dip(current: np.ndarray, prior: np.ndarray) -> bool:
     return changed.mean() >= 0.08 and np.count_nonzero(changed.sum(axis=1) >= 3) >= 9
 
 
-def line_visible(frame: np.ndarray, water: np.ndarray, point: Point) -> bool:
+def line_visible(
+    frame: np.ndarray, water: np.ndarray, point: Point, old_cursor: Point | None = None
+) -> bool:
     # A fish pulls the float under the water while the line remains above it.
     # Look for a connected stroke above the surface, relative to the uncast scene.
     x, y = point
-    area = np.s_[max(0, y - 64) : y - 7, max(0, x - 136) : x + 136]
+    left, top = max(0, x - 136), max(0, y - 64)
+    area = np.s_[top : y - 7, left : x + 136]
     current, empty = frame[area], water[area]
     diff = cv2.absdiff(current, empty).max(axis=2)
+    if old_cursor is not None:
+        # The software cursor was at the aiming point in the first reference.
+        cx, cy = old_cursor[0] - left, old_cursor[1] - top
+        cv2.rectangle(diff, (cx - 8, cy - 8), (cx + 36, cy + 36), 0, -1)
     threshold = max(14, (float(current.max()) + float(empty.max())) * 0.10)
     stats = cv2.connectedComponentsWithStats((diff > threshold).astype(np.uint8))[2][1:]
     return any(
@@ -86,6 +93,7 @@ class Fishing:
         allowed: frozenset[int] | None,
         now: float,
         water: np.ndarray | None = None,
+        old_cursor: Point | None = None,
     ):
         if allowed == frozenset():
             raise ValueError("请至少选择一种声呐渔获。")
@@ -99,6 +107,7 @@ class Fishing:
         self.previous_label = None
         self.confirmed_label = None
         self.water = water
+        self.old_cursor = old_cursor
         self.line_seen = False
         self.reeling_since = self.clear_since = None
         self.reels = 0
@@ -140,14 +149,16 @@ class Fishing:
             if self.water is not None:
                 if motion(sample, patch(self.water, point)).mean() < 0.025:
                     return
-                self.line_seen = line_visible(frame, self.water, point)
+                self.line_seen = line_visible(frame, self.water, point, self.old_cursor)
             self.ready = True
 
     def check_reel(self, frame: np.ndarray, now: float) -> Action | None:
         elapsed = now - self.reeling_since
         if elapsed > 3.5:
             raise RuntimeError("未确认收竿，已暂停重抛。请检查钓鱼键和画面遮挡。")
-        if elapsed < 0.65:
+        # With no pre-cast view (manual takeover) we cannot check the line.
+        # Allow the full dip and splash to pass before learning the empty water.
+        if elapsed < (0.65 if self.line_seen else 1.75):
             return None
         x, y = self.point
         # Test both the quiet and submerged float. An ignored key can leave either one.
@@ -158,13 +169,16 @@ class Fishing:
             for t in (self.template, self.bite)
             if t.std() > 0  # A constant template scores 1.0 against every image.
         )
-        if visible or (self.line_seen and line_visible(frame, self.water, self.point)):
+        if visible or (
+            self.line_seen and line_visible(frame, self.water, self.point, self.old_cursor)
+        ):
             self.clear_since = None
         elif self.clear_since is None:
             self.clear_since = now
         elif now - self.clear_since >= 0.40:
             self.reeling_since = self.clear_since = None
             self.water = frame
+            self.old_cursor = None
             self.reels += 1
             self.observe_at = now + 1.15
             return Action.CAST
