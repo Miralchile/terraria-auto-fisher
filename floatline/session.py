@@ -26,7 +26,7 @@ class Session:
         self.window = window
         self.aim = desktop.position()
         if math.dist(mark, self.aim) < 32:
-            raise ValueError("请把鼠标移回抛竿瞄准点，离浮漂至少 32 像素后再按 ]。")
+            raise ValueError("请将鼠标移回瞄准点，离浮漂至少 32 像素后再开始。")
         desktop.check_window(window)
         self.rect = window.region(mark)
         point = (mark[0] - self.rect[0], mark[1] - self.rect[1])
@@ -72,12 +72,14 @@ class Session:
             action = self.fishing.label(result if now - self.read_at < 0.65 else None, now)
             if action:
                 return action
-            if result and self.fishing.last_label == result:
-                self.status = f"放过 · {result.zh}"
+            item = self.fishing.confirmed_label
+            self.status = f"放过 · {item.zh}" if item else "等待声呐提示"
         if now - self.read_at >= 0.12:
             x, y = self.fishing.point
             left = max(x - 220, 0)
-            area = frame[: y + 5, left : x + 220]
+            # A bright bobber can itself be recognized as a single Chinese glyph.
+            # Only the floating name above it belongs in the OCR input.
+            area = frame[: y - 8, left : x + 220]
             self.read_at = now
             self.pending = self.executor.submit(self.reader.result().read, area, x - left)
         return None
@@ -97,7 +99,7 @@ class Session:
             self.click()
             if action is Action.REEL:
                 self.reels += 1
-                item = self.fishing.last_label
+                item = self.fishing.confirmed_label
                 self.status = f"收竿 · {item.zh}" if item else "已收竿"
             else:
                 self.status = "已抛竿，正在定位浮漂"

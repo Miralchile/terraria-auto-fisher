@@ -26,7 +26,7 @@ class Window:
     def region(self, point: Point) -> tuple[int, int, int, int]:
         x, y = point
         if not (self.left + 18 <= x <= self.right - 18 and self.top + 18 <= y <= self.bottom - 18):
-            raise ValueError("浮漂离窗口边缘太近，请换个落点后按 [。")
+            raise ValueError("浮漂离窗口边缘太近，请换个落点重新标记。")
         return (
             max(self.left, x - 240),
             max(self.top, y - 146),
@@ -50,8 +50,17 @@ def edges(image: np.ndarray) -> np.ndarray:
     return cv2.Sobel(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), cv2.CV_32F, 1, 0)
 
 
-def changed(a: np.ndarray, b: np.ndarray) -> float:
-    return float(np.mean(cv2.absdiff(a, b).max(axis=2) > 30))
+def motion(current: np.ndarray, prior: np.ndarray) -> np.ndarray:
+    # At night both the splash and the background get darker.
+    threshold = np.clip(prior.max() * 0.14, 14, 32)
+    return cv2.absdiff(current, prior).max(axis=2) > threshold
+
+
+def dip(current: np.ndarray, prior: np.ndarray) -> bool:
+    # Ripples can change many pixels along a narrow horizontal band, especially
+    # when zoomed in. A dip or splash crosses several rows of the 32 x 26 patch.
+    changed = motion(current, prior)
+    return changed.mean() >= 0.08 and np.count_nonzero(changed.sum(axis=1) >= 3) >= 9
 
 
 class Fishing:
@@ -68,7 +77,7 @@ class Fishing:
         self.stable_since = None
         self.before_motion = None
         self.previous_label = None
-        self.last_label = None
+        self.confirmed_label = None
         self.cast_at = None
         self.observe_at = now
 
@@ -84,7 +93,7 @@ class Fishing:
 
     def settle(self, frame: np.ndarray, now: float):
         if now - self.observe_at > 8:
-            raise RuntimeError("未找到稳定浮漂。检查鱼饵和落点，重新抛竿后按 [。")
+            raise RuntimeError("未找到稳定浮漂。检查鱼饵和落点，重新抛竿并标记。")
         point = self.origin if self.template is None else self.locate(frame)
         if point is None or self.previous is None:
             self.stable_since = None
@@ -94,7 +103,7 @@ class Fishing:
         if (
             abs(self.point[0] - point[0]) > 5
             or abs(self.point[1] - point[1]) > 4
-            or changed(sample, patch(self.previous, point)) > 0.08
+            or dip(sample, patch(self.previous, point))
         ):
             self.stable_since = None
         self.point = point
@@ -104,7 +113,7 @@ class Fishing:
             if self.template is None:
                 self.template = edges(sample)
                 if self.template.std() < 9:
-                    raise RuntimeError("浮漂特征太弱。请调亮钓点并将 [ 对准浮漂中心。")
+                    raise RuntimeError("浮漂特征太弱。请在亮处抛竿，对准浮漂中心重新标记。")
             self.ready = True
 
     def observe(self, frame: np.ndarray, now: float) -> Action | None:
@@ -119,7 +128,7 @@ class Fishing:
         if not self.ready:
             self.settle(frame, now)
         elif self.previous is not None:
-            if changed(frame, self.previous) > 0.40:
+            if np.mean(cv2.absdiff(frame, self.previous).max(axis=2) > 30) > 0.40:
                 raise RuntimeError("画面大幅变化，已停止。请重新标记浮漂。")
             if self.allowed is None:
                 current = patch(frame, self.point)
@@ -127,10 +136,12 @@ class Fishing:
                 # Compare both frames to the same quiet patch: ignore a one-frame flash,
                 # but detect a float that moves down and stays submerged.
                 if self.before_motion is not None:
-                    if changed(current, self.before_motion) >= 0.08:
+                    # The splash collapses quickly. A second frame still has to
+                    # differ from the quiet water but need not span as many rows.
+                    if motion(current, self.before_motion).mean() >= 0.08:
                         return self.reel(now)
                     self.before_motion = None
-                elif changed(current, prior) >= 0.08:
+                elif dip(current, prior):
                     self.before_motion = prior
         self.previous = frame
         return None
@@ -140,10 +151,9 @@ class Fishing:
             return None
         confirmed = item is not None and item == self.previous_label
         self.previous_label = item
-        if confirmed:
-            self.last_label = item
-            if item.id in self.allowed:
-                return self.reel(now)
+        self.confirmed_label = item if confirmed else None
+        if confirmed and item.id in self.allowed:
+            return self.reel(now)
         return None
 
     def reel(self, now: float) -> Action:

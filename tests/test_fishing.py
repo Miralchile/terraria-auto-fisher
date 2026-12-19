@@ -78,6 +78,23 @@ class FishingTest(unittest.TestCase):
             frame[:15, :70] = t * 50
             self.assertIsNone(fishing.observe(frame, t))
 
+    def test_dim_splash_still_triggers(self):
+        fishing = Fishing((145, 90), None, 0)
+        water = lake() // 3
+        for t in (0, 0.1, 0.6):
+            fishing.observe(water, t)
+        splash = water.copy()
+        splash[78:94, 141:149] += 20
+        self.assertIsNone(fishing.observe(splash, 1))
+        self.assertIs(fishing.observe(splash, 1.05), Action.REEL)
+
+    def test_bright_horizontal_ripples_do_not_reel(self):
+        fishing = settled()
+        for t in range(1, 6):
+            frame = lake()
+            frame[88:94, 130:160] = 230
+            self.assertIsNone(fishing.observe(frame, t))
+
     def test_sonar_ignores_motion_off_list_low_confidence_and_suffixes(self):
         fishing = settled(frozenset({2300}))
         for tick in range(1, 10):
@@ -173,3 +190,57 @@ class SonarTest(unittest.TestCase):
         self.assertIsNone(ocr.read(image, 200))
         cv2.putText(image, "Golden Crate", (96, 78), cv2.FONT_HERSHEY_SIMPLEX, 1, (70, 217, 255), 2)
         self.assertEqual(ocr.read(image, 200), identify("金匣"))
+
+
+class SessionTest(unittest.TestCase):
+    def test_sonar_skip_reel_then_recast_with_real_ocr_and_mock_desktop(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import call
+
+        desktop = Mock()
+        desktop.position.return_value = (30, 40)
+        desktop.pressed.return_value = set()
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            patch("floatline.session.mss.mss") as capture,
+            patch("floatline.session.time.monotonic") as clock,
+            patch("floatline.session.time.sleep"),
+        ):
+            clock.return_value = 100
+            reader = pool.submit(Sonar)
+            reader.result(timeout=45)
+            session = Session(
+                desktop, Window(7, 0, 0, 320, 136), (145, 90), frozenset({2300}), reader, pool
+            )
+
+            def step(t, name):
+                image = lake()
+                font = cv2.FONT_HERSHEY_SIMPLEX
+                width = cv2.getTextSize(name, font, 0.8, 2)[0][0]
+                cv2.putText(image, name, (145 - width // 2, 52), font, 0.8, (235, 245, 250), 2)
+                capture.return_value.grab.return_value = cv2.cvtColor(image, cv2.COLOR_BGR2BGRA)
+                clock.return_value = 100 + t
+                session.tick()
+                if session.pending:
+                    session.pending.result(timeout=10)
+
+            for i in range(8):
+                step(i * 0.15, "")
+            for i in range(4):
+                step(1.2 + i * 0.15, "Bumblebee Tuna")
+            self.assertIn("大黄蜂金枪鱼", session.status)
+            step(1.8, "")
+            step(1.95, "")
+            self.assertEqual(session.status, "等待声呐提示")
+            desktop.button.assert_not_called()
+            for i in range(4):
+                step(2.1 + i * 0.15, "Tuna")
+            self.assertEqual(session.reels, 1)
+            self.assertEqual(desktop.button.call_args_list, [call(True), call(False)])
+            step(3.6, "")
+            self.assertEqual(desktop.button.call_args_list, [call(True), call(False)] * 2)
+            for i in range(8):
+                step(5 + i * 0.15, "")
+            self.assertTrue(session.fishing.ready)
+            session.close()
+            capture.return_value.close.assert_called_once()

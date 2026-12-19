@@ -36,6 +36,6 @@ class Sonar:
         labels = [
             text
             for box, text, score in zip(result.boxes, result.txts, result.scores)
-            if score >= 0.82 and abs(box[:, 0].mean() / 2 - center_x) <= 30
+            if score >= 0.75 and abs(box[:, 0].mean() / 2 - center_x) <= 30
         ]
         return identify(labels[0]) if len(labels) == 1 else None

@@ -167,7 +167,7 @@ class MainWindow(QWidget):
 
     def start(self):
         if self.mark is None:
-            raise ValueError("请先抛竿，把鼠标指向浮漂并按 [。")
+            raise ValueError("请先抛竿，把鼠标指向浮漂，按左方括号键标记。")
         window, point = self.mark
         sonar = self.sonar.isChecked()
         self.session = Session(
