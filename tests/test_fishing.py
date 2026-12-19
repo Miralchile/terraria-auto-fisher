@@ -1,0 +1,175 @@
+import unittest
+from collections import Counter
+from unittest.mock import Mock, patch
+
+import cv2
+import numpy as np
+
+from floatline.catalog import CATCHES, identify
+from floatline.fishing import Action, Fishing, Window
+from floatline.session import Session
+from floatline.sonar import Sonar
+
+
+def lake(x=145, y=90):
+    image = np.full((136, 320, 3), (70, 90, 70), dtype=np.uint8)
+    image[90:] = (145, 80, 36)
+    if x is not None:
+        cv2.line(image, (x - 65, y - 30), (x, y), (240, 250, 250), 2)
+        cv2.circle(image, (x, y), 6, (50, 70, 220), -1)
+    return image
+
+
+def settled(allowed=None):
+    fishing = Fishing((145, 90), allowed, 0)
+    for t in (0, 0.05, 0.25, 0.5):
+        fishing.observe(lake(), t)
+    assert fishing.ready
+    return fishing
+
+
+class CatalogTest(unittest.TestCase):
+    def test_groups_and_ids(self):
+        self.assertEqual(
+            Counter(c.group for c in CATCHES),
+            {"宝匣": 26, "任务鱼": 41, "普通鱼": 13, "药水鱼": 15, "其他渔获": 33},
+        )
+        self.assertEqual(len({c.id for c in CATCHES}), len(CATCHES))
+        self.assertEqual(
+            {c.id for c in CATCHES if c.group == "任务鱼"}, set(range(2450, 2489)) | {4393, 4394}
+        )
+        self.assertEqual(
+            {c.id for c in CATCHES if c.group == "宝匣"},
+            set(range(2334, 2337))
+            | set(range(3203, 3209))
+            | set(range(3979, 3988))
+            | {4405, 4406, 4407, 4408, 4877, 4878, 5002, 5003},
+        )
+
+    def test_match_full_chinese_or_english_names(self):
+        for item in CATCHES:
+            self.assertEqual(identify(item.zh), item)
+            self.assertEqual(identify(item.en.upper()), item)
+        self.assertEqual(identify("  Golden  Crate （2） ").zh, "金匣")
+        self.assertEqual(identify("Cap’n Tunabeard").id, 2480)
+        for text in ("Crate", "鲈", "Bass boost", "木匣子", "金匣 木匣", "未知鱼"):
+            self.assertIsNone(identify(text))
+
+
+class FishingTest(unittest.TestCase):
+    def test_no_sonar_one_reel_and_one_recast(self):
+        fishing = settled()
+        self.assertIsNone(fishing.observe(lake(y=101), 1))
+        self.assertIs(fishing.observe(lake(y=101), 1.05), Action.REEL)
+        self.assertIsNone(fishing.observe(lake(), 1.9))
+        self.assertIs(fishing.observe(lake(None), 2.1), Action.CAST)
+        for t in (2.2, 2.75, 3.1):
+            self.assertIsNone(fishing.observe(lake(y=106), t))
+        for t in (3.3, 3.4, 3.89):
+            self.assertIsNone(fishing.observe(lake(x=178), t))
+        self.assertTrue(fishing.ready)
+        self.assertEqual(fishing.point, (178, 90))
+        fishing.observe(lake(178, 103), 4)
+        self.assertIs(fishing.observe(lake(178, 102), 4.05), Action.REEL)
+
+    def test_flash_and_distant_motion_do_not_reel(self):
+        fishing = settled()
+        for t, frame in enumerate([lake(y=105), lake(), lake(), lake()], 1):
+            frame[:15, :70] = t * 50
+            self.assertIsNone(fishing.observe(frame, t))
+
+    def test_sonar_ignores_motion_off_list_low_confidence_and_suffixes(self):
+        fishing = settled(frozenset({2300}))
+        for tick in range(1, 10):
+            self.assertIsNone(fishing.observe(lake(y=90 + tick * 4), tick))
+        for name in ("大黄蜂金枪鱼", "Bumblebee Tuna", "Tuna", "", "Tuna", "鲈鱼", "Tuna"):
+            self.assertIsNone(fishing.label(identify(name), 10))
+        self.assertIs(fishing.label(identify("金枪鱼"), 10.2), Action.REEL)
+        self.assertIsNone(fishing.label(identify("金枪鱼"), 10.4))
+
+    def test_no_whitelist_rejected(self):
+        with self.assertRaisesRegex(ValueError, "至少"):
+            Fishing((145, 90), frozenset(), 0)
+
+    def test_missing_float_stops_after_cast(self):
+        fishing = settled()
+        fishing.observe(lake(y=101), 1)
+        fishing.observe(lake(y=101), 1.1)
+        self.assertIs(fishing.observe(lake(None), 2.2), Action.CAST)
+        self.assertIsNone(fishing.observe(lake(None), 6))
+        with self.assertRaisesRegex(RuntimeError, "浮漂"):
+            fishing.observe(lake(None), 12)
+
+    def test_screen_change_or_blank_calibration_stops(self):
+        with self.assertRaisesRegex(RuntimeError, "变化"):
+            settled().observe(np.full_like(lake(), 255), 1)
+        fishing = Fishing((145, 90), None, 0)
+        with self.assertRaisesRegex(RuntimeError, "特征"):
+            for t in (0, 0.1, 0.6):
+                fishing.observe(lake(None), t)
+
+    def test_clip_to_window_and_reject_invalid_marker(self):
+        w = Window(7, -800, 10, 0, 610)
+        self.assertEqual(w.region((-50, 130)), (-290, 10, 0, 180))
+        self.assertFalse(w.contains((1, 15)))
+        with self.assertRaises(ValueError):
+            w.region((-798, 22))
+
+
+class InputTest(unittest.TestCase):
+    def setUp(self):
+        self.desktop = Mock()
+        self.desktop.position.return_value = (340, 90)
+        self.desktop.pressed.return_value = set()
+        window = Window(7, 0, 0, 800, 600)
+        with patch("floatline.session.mss.mss"):
+            self.session = Session(self.desktop, window, (170, 145), None, None, None)
+
+    def test_focus_loss_or_escape_prevents_click(self):
+        self.desktop.pressed.return_value = {"Esc"}
+        with self.assertRaises(RuntimeError):
+            self.session.click()
+        self.desktop.pressed.return_value = set()
+        self.desktop.check_window.side_effect = RuntimeError("inactive")
+        with self.assertRaisesRegex(RuntimeError, "inactive"):
+            self.session.click()
+        self.desktop.button.assert_not_called()
+
+    def test_cursor_move_prevents_click(self):
+        self.desktop.position.return_value = (351, 90)
+        with self.assertRaisesRegex(RuntimeError, "鼠标"):
+            self.session.click()
+        self.desktop.button.assert_not_called()
+
+    def test_release_even_if_wait_interrupted(self):
+        with (
+            patch("floatline.session.time.sleep", side_effect=InterruptedError),
+            self.assertRaises(InterruptedError),
+        ):
+            self.session.click()
+        self.assertEqual(
+            [call.args[0] for call in self.desktop.button.call_args_list], [True, False]
+        )
+
+
+class SonarTest(unittest.TestCase):
+    def test_ambiguity_and_low_confidence(self):
+        ocr = Sonar.__new__(Sonar)
+        ocr.engine = Mock()
+        image = np.zeros((100, 240, 3), np.uint8)
+        center = np.array([[200, 50], [280, 50], [280, 86], [200, 86]])
+        for boxes, texts, scores in [
+            ([center], ["Bass"], [0.62]),
+            ([center + 140], ["Bass"], [0.99]),
+            ([center, center + 5], ["Bass", "Trout"], [0.91, 0.95]),
+            ([], [], []),
+        ]:
+            ocr.engine.return_value = Mock(boxes=boxes, txts=texts, scores=scores)
+            self.assertIsNone(ocr.read(image, 120))
+
+    def test_bundled_recognition(self):
+        ocr = Sonar()
+        image = np.full((120, 400, 3), 35, np.uint8)
+        self.assertIsNone(ocr.read(image, 200))
+        cv2.putText(image, "Golden Crate", (96, 78), cv2.FONT_HERSHEY_SIMPLEX, 1, (70, 217, 255), 2)
+        self.assertEqual(ocr.read(image, 200), identify("金匣"))

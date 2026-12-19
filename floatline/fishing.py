@@ -1,0 +1,154 @@
+"""Fishing decisions. No desktop access or implicit mouse events here."""
+
+from dataclasses import dataclass
+from enum import Enum, auto
+
+import cv2
+import numpy as np
+
+from .catalog import Catch
+
+Point = tuple[int, int]
+
+
+@dataclass(frozen=True)
+class Window:
+    handle: int
+    left: int
+    top: int
+    right: int
+    bottom: int
+
+    def contains(self, point: Point) -> bool:
+        x, y = point
+        return self.left <= x < self.right and self.top <= y < self.bottom
+
+    def region(self, point: Point) -> tuple[int, int, int, int]:
+        x, y = point
+        if not (self.left + 18 <= x <= self.right - 18 and self.top + 18 <= y <= self.bottom - 18):
+            raise ValueError("浮漂离窗口边缘太近，请换个落点后按 [。")
+        return (
+            max(self.left, x - 240),
+            max(self.top, y - 146),
+            min(self.right, x + 240),
+            min(self.bottom, y + 50),
+        )
+
+
+class Action(Enum):
+    REEL = auto()
+    CAST = auto()
+
+
+def patch(frame: np.ndarray, point: Point) -> np.ndarray:
+    x, y = point
+    return frame[y - 13 : y + 13, x - 16 : x + 16]
+
+
+def edges(image: np.ndarray) -> np.ndarray:
+    # Horizontal changes emphasize the float and line over a flat waterline.
+    return cv2.Sobel(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), cv2.CV_32F, 1, 0)
+
+
+def changed(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.mean(cv2.absdiff(a, b).max(axis=2) > 30))
+
+
+class Fishing:
+    """Follow one cast at a time. None means catch-all, an empty list never does."""
+
+    def __init__(self, point: Point, allowed: frozenset[int] | None, now: float):
+        if allowed == frozenset():
+            raise ValueError("请至少选择一种声呐渔获。")
+        self.origin = self.point = point
+        self.allowed = allowed
+        self.template = None
+        self.previous = None
+        self.ready = False
+        self.stable_since = None
+        self.before_motion = None
+        self.previous_label = None
+        self.last_label = None
+        self.cast_at = None
+        self.observe_at = now
+
+    def locate(self, frame: np.ndarray) -> Point | None:
+        x, y = self.origin
+        left, top = max(0, x - 126), max(0, y - 21)
+        area = frame[top : y + 21, left : x + 126]
+        scores = cv2.matchTemplate(edges(area), self.template, cv2.TM_CCOEFF_NORMED)
+        _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
+        if score < 0.54:
+            return None
+        return (left + dx + 16, top + dy + 13)
+
+    def settle(self, frame: np.ndarray, now: float):
+        if now - self.observe_at > 8:
+            raise RuntimeError("未找到稳定浮漂。检查鱼饵和落点，重新抛竿后按 [。")
+        point = self.origin if self.template is None else self.locate(frame)
+        if point is None or self.previous is None:
+            self.stable_since = None
+            return
+
+        sample = patch(frame, point)
+        if (
+            abs(self.point[0] - point[0]) > 5
+            or abs(self.point[1] - point[1]) > 4
+            or changed(sample, patch(self.previous, point)) > 0.08
+        ):
+            self.stable_since = None
+        self.point = point
+        if self.stable_since is None:
+            self.stable_since = now
+        elif now - self.stable_since >= 0.40:
+            if self.template is None:
+                self.template = edges(sample)
+                if self.template.std() < 9:
+                    raise RuntimeError("浮漂特征太弱。请调亮钓点并将 [ 对准浮漂中心。")
+            self.ready = True
+
+    def observe(self, frame: np.ndarray, now: float) -> Action | None:
+        if self.cast_at is not None:
+            if now >= self.cast_at:
+                self.cast_at = None
+                self.observe_at = now + 1.15
+                return Action.CAST
+            return None
+        if now < self.observe_at:
+            return None
+        if not self.ready:
+            self.settle(frame, now)
+        elif self.previous is not None:
+            if changed(frame, self.previous) > 0.40:
+                raise RuntimeError("画面大幅变化，已停止。请重新标记浮漂。")
+            if self.allowed is None:
+                current = patch(frame, self.point)
+                prior = patch(self.previous, self.point)
+                # Compare both frames to the same quiet patch: ignore a one-frame flash,
+                # but detect a float that moves down and stays submerged.
+                if self.before_motion is not None:
+                    if changed(current, self.before_motion) >= 0.08:
+                        return self.reel(now)
+                    self.before_motion = None
+                elif changed(current, prior) >= 0.08:
+                    self.before_motion = prior
+        self.previous = frame
+        return None
+
+    def label(self, item: Catch | None, now: float) -> Action | None:
+        if not self.ready or self.allowed is None:
+            return None
+        confirmed = item is not None and item == self.previous_label
+        self.previous_label = item
+        if confirmed:
+            self.last_label = item
+            if item.id in self.allowed:
+                return self.reel(now)
+        return None
+
+    def reel(self, now: float) -> Action:
+        self.cast_at = now + 1.0
+        self.ready = False
+        self.previous = self.stable_since = self.previous_label = None
+        self.before_motion = None
+        return Action.REEL
